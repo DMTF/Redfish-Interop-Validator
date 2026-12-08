@@ -4,6 +4,7 @@
 
 import html as html_mod
 import json
+from collections import defaultdict
 from datetime import datetime
 
 import openpyxl
@@ -306,6 +307,36 @@ def build_error_tally(error_classes, panel_title=None):
     ).format(heading, rows)
 
 
+def _build_repeated_failures(failures):
+    """Render failures shared by at least two distinct resource URIs."""
+    groups = []
+    for (resource_type, property_path, message), uris in sorted(
+        failures.items(), key=lambda item: (-len(item[1]), item[0])
+    ):
+        if len(uris) < 2:
+            continue
+        messages = message.strip().splitlines()
+        preview = messages[0] if len(messages) == 1 else "{} diagnostics".format(len(messages))
+        paths = "".join("<li><code>{}</code></li>".format(html_mod.escape(uri)) for uri in sorted(uris))
+        groups.append(
+            "<details><summary>{} resources: {} {} — {}</summary><p>{}</p><ul>{}</ul></details>".format(
+                len(uris),
+                html_mod.escape(resource_type),
+                html_mod.escape(property_path or "(resource)"),
+                html_mod.escape(preview),
+                "<br>".join(html_mod.escape(line) for line in messages),
+                paths,
+            )
+        )
+    if not groups:
+        return ""
+    return (
+        '<section aria-label="Repeated failures"><p><strong>Repeated failures</strong></p>'
+        + "".join(groups)
+        + "</section>"
+    )
+
+
 def html_report(sut: SystemUnderTest, report_dir, time, tool_version, args=None, profile_name=None):
     """
     Creates the HTML report for the system under test
@@ -382,6 +413,7 @@ def html_report(sut: SystemUnderTest, report_dir, time, tool_version, args=None,
     )
 
     # Build the URI results
+    failures = defaultdict(set)
     uris = sorted(list(sut._resources.keys()), key=str.lower)
     for index, uri in enumerate(uris):
         if not sut._resources[uri]["Validated"]:
@@ -399,10 +431,11 @@ def html_report(sut: SystemUnderTest, report_dir, time, tool_version, args=None,
 
         # Get the type info for the URI
         resource_type, resource_version, _ = sut.get_resource_type(uri)
+        resource_label = resource_type
         if resource_type is None:
-            resource_type = "Unknown Resource Type"
+            resource_label = "Unknown Resource Type"
         elif resource_version:
-            resource_type += ", " + resource_version
+            resource_label += ", " + resource_version
 
         # Build the results summary for the URI
         uri_summary = '<span class="badge badge-pass">&#10003; Pass: {}</span>'.format(
@@ -422,7 +455,7 @@ def html_report(sut: SystemUnderTest, report_dir, time, tool_version, args=None,
         payload_id = "payload{}".format(index)
         html += build_resource_header(
             uri,
-            resource_type,
+            resource_label,
             uri_summary,
             payload_id,
             results_id,
@@ -441,7 +474,8 @@ def html_report(sut: SystemUnderTest, report_dir, time, tool_version, args=None,
             result_class = ""
             raw_val = sut._resources[uri]["Results"][prop]["Value"]
             value_str = "<div>{}</div>".format(html_mod.escape(str(raw_val)) if raw_val is not None else "")
-            message_lines = sut._resources[uri]["Results"][prop]["Message"].split("\n")
+            message = sut._resources[uri]["Results"][prop]["Message"]
+            message_lines = message.split("\n")
             if sut._resources[uri]["Results"][prop]["Result"] == validate.Result.PASS:
                 result_class = 'class="res-pass"'
             elif sut._resources[uri]["Results"][prop]["Result"] == validate.Result.WARN:
@@ -450,6 +484,8 @@ def html_report(sut: SystemUnderTest, report_dir, time, tool_version, args=None,
                     value_str += '<div class="msg-warn">{}</div>'.format(html_mod.escape(item))
             elif sut._resources[uri]["Results"][prop]["Result"] == validate.Result.FAIL:
                 result_class = 'class="res-fail"'
+                if resource_type and message.strip():
+                    failures[resource_type, prop, message].add(uri)
                 for item in message_lines:
                     value_str += '<div class="msg-fail">{}</div>'.format(html_mod.escape(item))
             elif sut._resources[uri]["Results"][prop]["Result"] == validate.Result.SKIP:
@@ -517,7 +553,8 @@ def html_report(sut: SystemUnderTest, report_dir, time, tool_version, args=None,
         '<div class="filter-no-match" id="filterNoMatch">No resources match your filter.</div>'
     ).format(html)
     main_prefix = (
-        '<div class="section-heading">Resources Validated' '<span class="sh-count" id="totalCount"></span></div>'
+        _build_repeated_failures(failures)
+        + '<div class="section-heading">Resources Validated<span class="sh-count" id="totalCount"></span></div>'
     )
 
     with open(str(file), "w", encoding="utf-8") as fd:
